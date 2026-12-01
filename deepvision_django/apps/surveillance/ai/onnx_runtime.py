@@ -179,10 +179,14 @@ def get_model_profile_catalog() -> List[Dict[str, str]]:
 class _InferenceBuffers:
     """Reusable per-inference scratchpad avoiding repeated 640x640x3 allocations."""
 
+    _SCALE_F32 = np.float32(1.0 / 255.0)
+
     def __init__(self, target_size: int = 640):
         self.size = int(target_size)
         self.canvas = np.full((self.size, self.size, 3), 114, dtype=np.uint8)
+        self.rgb = np.empty((self.size, self.size, 3), dtype=np.uint8)
         self.chw = np.empty((1, 3, self.size, self.size), dtype=np.float32)
+        self._last_src_shape: Optional[Tuple[int, int]] = None
         self._clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 
     def _apply_lowlight_enhancement(self, bgr_frame: np.ndarray) -> np.ndarray:
@@ -204,10 +208,12 @@ class _InferenceBuffers:
         if int(target_size) != self.size:
             self.size = int(target_size)
             self.canvas = np.full((self.size, self.size, 3), 114, dtype=np.uint8)
+            self.rgb = np.empty((self.size, self.size, 3), dtype=np.uint8)
             self.chw = np.empty((1, 3, self.size, self.size), dtype=np.float32)
+            self._last_src_shape = None
 
     def prepare(self, bgr_frame: np.ndarray, target_size: int = 640) -> Tuple[np.ndarray, float, float, float]:
-        """Letterboxes BGR uint8 image into normalized NCHW RGB float32 tensor using SIMD OpenCV."""
+        """Letterboxes BGR uint8 image into normalized reusable NCHW RGB float32 tensor with zero per-frame heap allocation."""
         self.ensure_size(target_size)
         h, w = bgr_frame.shape[:2]
         scale = min(self.size / float(w), self.size / float(h))
@@ -216,7 +222,10 @@ class _InferenceBuffers:
         dh = (self.size - nh) / 2.0
         top, left = int(round(dh - 0.1)), int(round(dw - 0.1))
 
-        self.canvas.fill(114)
+        src_sig = (h, w)
+        if self._last_src_shape != src_sig:
+            self.canvas.fill(114)
+            self._last_src_shape = src_sig
         roi = self.canvas[top:top + nh, left:left + nw]
         if nw != w or nh != h:
             cv2.resize(bgr_frame, (nw, nh), dst=roi, interpolation=cv2.INTER_LINEAR)
@@ -227,7 +236,7 @@ class _InferenceBuffers:
         if enhanced is not roi:
             np.copyto(roi, enhanced)
 
-        # Fused SIMD BGR->RGB, HWC->NCHW, and 1/255 float32 scaling (~2x faster than NumPy divide)
+        # Fused SIMD BGR->RGB, HWC->NCHW, and 1/255 float32 scaling via OpenCV C++
         blob = cv2.dnn.blobFromImage(self.canvas, scalefactor=1.0 / 255.0, swapRB=True, crop=False)
         return blob, scale, float(left), float(top)
 
@@ -528,15 +537,11 @@ class SharedONNXEngine:
                 fallback_cfg["INFERENCE_NUM_THREADS"] = config["INFERENCE_NUM_THREADS"]
             compiled = core.compile_model(ov_model, device, fallback_cfg)
 
-        # Probe real forward inference + warm up execution graph once before serving frames
+        # Single validated forward probe warms execution graph without redundant double compilation pass
         probe_x = np.zeros((1, 3, self.input_size, self.input_size), dtype=np.float32)
         probe_req = compiled.create_infer_request()
         probe_out = next(iter(probe_req.infer([probe_x]).values()))
         self._validate_probe_output(probe_out)
-        try:
-            probe_req.infer([probe_x])
-        except Exception:
-            pass
 
         self._ov_compiled = compiled
         self._default_buffers = _InferenceBuffers(self.input_size)

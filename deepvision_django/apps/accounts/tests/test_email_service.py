@@ -320,3 +320,290 @@ class EmailRetryAndDeliveryLogTests(SimpleTestCase):
         self.assertFalse(ok)
         self.assertEqual(mail.outbox, [])
 
+
+@override_settings(
+    EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+    EMAIL_HOST="smtp.example.test",
+    EMAIL_PORT=587,
+    EMAIL_HOST_USER="operator",
+    EMAIL_HOST_PASSWORD="test-only",
+    EMAIL_USE_TLS=True,
+    EMAIL_USE_SSL=False,
+    DEFAULT_FROM_EMAIL="alerts@example.test",
+    EMAIL_TIMEOUT=2,
+)
+class ComprehensiveEmailAcceptanceTests(SimpleTestCase):
+    def setUp(self):
+        mail.outbox = []
+        from apps.accounts.email_service import (
+            _ALERT_REPEAT_WINDOW,
+            reset_email_runtime_status,
+            send_camera_offline_email,
+            send_camera_online_email,
+        )
+        from apps.notifications.delivery_service import clear_delivery_log
+        _ALERT_REPEAT_WINDOW.clear()
+        send_camera_offline_email._cooldown_cache = {}
+        send_camera_online_email._cooldown_cache = {}
+        reset_email_runtime_status()
+        clear_delivery_log()
+
+    @patch("apps.cameras.surveillance_config.get_camera_surveillance_config")
+    @patch("apps.accounts.models.User.objects.filter")
+    @patch("apps.notifications.models.NotificationPreference.objects.filter")
+    def test_every_security_event_category_uses_customized_template(self, pref_filter, user_filter, get_cfg):
+        from datetime import datetime, timezone as dt_tz
+        from apps.evidence.models import Evidence
+
+        pref_filter.return_value.first.return_value = SimpleNamespace(
+            enabled=True,
+            notify_critical=True,
+            notify_high=True,
+            notify_medium=True,
+            notify_low=True,
+            notify_restricted_entry=True,
+            notify_loitering=True,
+            notify_unusual_movement=True,
+            notify_abandoned_object=True,
+            notify_system_events=True,
+        )
+        user_filter.return_value.only.return_value.first.return_value = SimpleNamespace(
+            email="secops@example.test", full_name="SecOps Lead"
+        )
+        get_cfg.return_value = {"notification_recipients": [], "entry_direction": "enter"}
+
+        cases = [
+            ("restricted_area_entry", "high", "Restricted-Area Entry"),
+            ("restricted_area_exit", "low", "Restricted-Area Exit"),
+            ("intrusion", "critical", "Unauthorized Access"),
+            ("loitering", "medium", "Loitering Detection"),
+            ("unusual_movement", "medium", "Unusual / Erratic Movement"),
+            ("rapid_movement", "high", "Rapid Movement"),
+            ("abandoned_object", "high", "Abandoned Object Detection"),
+            ("crowding", "medium", "Crowd / High-Density"),
+            ("unexpected_object", "critical", "CRITICAL SECURITY INCIDENT"),
+            ("clip_scene_match", "high", "AI Semantic Scene Alert"),
+        ]
+
+        with patch.object(Evidence.objects, "filter") as ev_filter:
+            ev_filter.return_value.values_list.return_value.first.return_value = 991
+            for idx, (ev_type, sev, expected_phrase) in enumerate(cases, start=1):
+                mail.outbox = []
+                cam = SimpleNamespace(id=10 + idx, name=f"Gate Cam <{idx}>", location="Sector B")
+                alert = SimpleNamespace(
+                    id=9000 + idx,
+                    severity=sev,
+                    event_type=ev_type,
+                    title="",
+                    message=f"Simulated {ev_type} event\nLine 2 detail",
+                    camera_id=cam.id,
+                    camera=cam,
+                    location="Vault North",
+                    track_id=50 + idx,
+                    confidence=0.91,
+                    detected_at=datetime(2026, 12, 1, 2, 15, idx, tzinfo=dt_tz.utc),
+                )
+                ok = send_security_alert_email(1, alert)
+                self.assertTrue(ok, f"Expected email send for {ev_type}")
+                self.assertEqual(len(mail.outbox), 1)
+                msg = mail.outbox[0]
+                self.assertEqual(msg.to, ["secops@example.test"])
+                html = msg.alternatives[0][0]
+                text = msg.body
+                self.assertNotIn("<script>", html)
+                self.assertIn(expected_phrase, html)
+                self.assertIn("IST", html)
+                self.assertIn("UTC", html)
+                self.assertIn(f"#alerts?incident={9000 + idx}", html)
+                self.assertIn("/evidence/991/preview/", html)
+                self.assertIn(f"Event #{9000 + idx}", text)
+                self.assertIn("Gate Cam", text)
+                self.assertIn("Recommended Action", text)
+
+    @patch("apps.cameras.surveillance_config.get_camera_surveillance_config")
+    @patch("apps.accounts.models.User.objects.filter")
+    @patch("apps.notifications.models.NotificationPreference.objects.filter")
+    def test_restricted_area_repeated_detection_and_exit_distinction(self, pref_filter, user_filter, get_cfg):
+        from datetime import datetime, timezone as dt_tz
+        from apps.evidence.models import Evidence
+
+        pref_filter.return_value.first.return_value = SimpleNamespace(
+            enabled=True,
+            notify_critical=True,
+            notify_high=True,
+            notify_medium=False,
+            notify_low=False,
+            notify_restricted_entry=True,
+            notify_loitering=True,
+            notify_unusual_movement=True,
+            notify_abandoned_object=True,
+            notify_system_events=True,
+        )
+        user_filter.return_value.only.return_value.first.return_value = SimpleNamespace(email="owner@example.test")
+        get_cfg.return_value = {
+            "notification_recipients": ["guard@example.test"],
+            "entry_direction": "exit",
+            "restricted_entry_enabled": True,
+        }
+
+        with patch.object(Evidence.objects, "filter") as ev_filter:
+            ev_filter.return_value.values_list.return_value.first.return_value = None
+            a1 = SimpleNamespace(
+                id=9101, severity="high", event_type="restricted_area_entry",
+                title="", message="Entered Zone A", camera_id=5, camera=SimpleNamespace(id=5, name="Dock", location="Bay 1"),
+                location="Server Room", track_id=12, confidence=0.88,
+                detected_at=datetime(2026, 12, 1, 3, 0, 0, tzinfo=dt_tz.utc),
+            )
+            a2 = SimpleNamespace(
+                id=9102, severity="high", event_type="restricted_area_entry",
+                title="", message="Entered Zone A again", camera_id=5, camera=SimpleNamespace(id=5, name="Dock", location="Bay 1"),
+                location="Server Room", track_id=13, confidence=0.92,
+                detected_at=datetime(2026, 12, 1, 3, 1, 0, tzinfo=dt_tz.utc),
+            )
+            a3 = SimpleNamespace(
+                id=9103, severity="low", event_type="restricted_area_exit",
+                title="", message="Exited Zone A", camera_id=5, camera=SimpleNamespace(id=5, name="Dock", location="Bay 1"),
+                location="Server Room", track_id=12, confidence=0.86,
+                detected_at=datetime(2026, 12, 1, 3, 2, 0, tzinfo=dt_tz.utc),
+            )
+
+            self.assertTrue(send_security_alert_email(7, a1))
+            self.assertIn("Restricted-Area Entry", mail.outbox[0].alternatives[0][0])
+
+            mail.outbox = []
+            self.assertTrue(send_security_alert_email(7, a2))
+            self.assertIn("Repeated Restricted-Area Entry", mail.outbox[0].alternatives[0][0])
+            self.assertIn("2 recent detections", mail.outbox[0].alternatives[0][0])
+
+            # Duplicate replay of exact alert ID must be suppressed by idempotency
+            mail.outbox = []
+            self.assertTrue(send_security_alert_email(7, a2))
+            self.assertEqual(len(mail.outbox), 0)
+
+            # Restricted-area exit under directional 'exit' rule succeeds cleanly
+            mail.outbox = []
+            self.assertTrue(send_security_alert_email(7, a3))
+            self.assertIn("Restricted-Area Exit", mail.outbox[0].alternatives[0][0])
+
+    @patch("apps.cameras.surveillance_config.get_camera_surveillance_config")
+    @patch("apps.accounts.models.User.objects.filter")
+    @patch("apps.notifications.models.NotificationPreference.objects.filter")
+    @patch("apps.cameras.models.Camera.objects.filter")
+    def test_camera_offline_online_and_status_account_admin_emails(
+        self, cam_filter, pref_filter, user_filter, get_cfg
+    ):
+        from apps.accounts.email_service import (
+            send_account_security_email,
+            send_admin_notification_email,
+            send_camera_offline_email,
+            send_camera_online_email,
+            send_incident_status_email,
+        )
+
+        cam = SimpleNamespace(id=88, name="Main Gate", location="Entrance", user_id=2, status="online")
+        cam_filter.return_value.first.return_value = cam
+        pref_filter.return_value.first.return_value = SimpleNamespace(enabled=True, notify_system_events=True)
+        user_filter.return_value.only.return_value.first.return_value = SimpleNamespace(
+            email="admin2@example.test", full_name="Admin Two"
+        )
+        get_cfg.return_value = {"notification_recipients": []}
+
+        self.assertTrue(send_camera_offline_email(88, reason="RTSP drop", cooldown_seconds=300))
+        self.assertIn("Camera Offline Alert", mail.outbox[-1].subject)
+
+        self.assertTrue(send_camera_online_email(88, reason="Stream restored", cooldown_seconds=120))
+        self.assertIn("Camera Online", mail.outbox[-1].subject)
+        self.assertIn("Reconnected", mail.outbox[-1].alternatives[0][0])
+
+        alert = SimpleNamespace(
+            id=401, title="Perimeter Breach", event_type="intrusion",
+            severity="critical", camera_id=88, camera=cam, location="Gate Zone",
+        )
+        self.assertTrue(
+            send_incident_status_email(
+                2, alert, old_status="new", new_status="acknowledged", actor_name="Admin Two", async_dispatch=False
+            )
+        )
+        self.assertIn("Incident #401 Acknowledged", mail.outbox[-1].subject)
+
+        self.assertTrue(send_account_security_email(2, "password_changed", detail="Reset code verified", async_dispatch=False))
+        self.assertIn("Password Updated", mail.outbox[-1].subject)
+
+        self.assertTrue(
+            send_admin_notification_email(
+                "admin2@example.test",
+                title="Scheduled Maintenance",
+                message="Database check passed.",
+                severity="medium",
+                full_name="Admin Two",
+                user_id=2,
+                async_retries=False,
+            )
+        )
+        self.assertIn("Scheduled Maintenance", mail.outbox[-1].subject)
+
+    def test_async_dispatch_never_blocks_caller_thread(self):
+        import time
+        from apps.accounts.email_service import dispatch_security_alert_email_async
+        from apps.evidence.models import Evidence
+
+        with patch("apps.accounts.email_service.send_security_alert_email") as mock_send:
+            def slow_send(*args, **kwargs):
+                time.sleep(0.35)
+                return True
+            mock_send.side_effect = slow_send
+            alert = SimpleNamespace(id=777, severity="critical", event_type="intrusion")
+            t0 = time.perf_counter()
+            ok = dispatch_security_alert_email_async(1, alert)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertTrue(ok)
+            self.assertLess(elapsed_ms, 200.0)
+            time.sleep(0.45)
+            mock_send.assert_called_once()
+
+    @patch("apps.cameras.surveillance_config.get_camera_surveillance_config")
+    @patch("apps.accounts.models.User.objects.filter")
+    @patch("apps.notifications.models.NotificationPreference.objects.filter")
+    def test_cross_user_email_isolation_never_leaks_other_user_address(self, pref_filter, user_filter, get_cfg):
+        from datetime import datetime, timezone as dt_tz
+        from apps.accounts.email_service import send_security_alert_email
+        from apps.evidence.models import Evidence
+
+        mail.outbox = []
+        get_cfg.return_value = {"notification_recipients": []}
+        pref_filter.return_value.first.return_value = None
+
+        def user_lookup(**kwargs):
+            uid = kwargs.get("id")
+            if uid == 101:
+                return SimpleNamespace(
+                    only=lambda *a: SimpleNamespace(
+                        first=lambda: SimpleNamespace(email="owner101@example.test", full_name="Owner 101")
+                    )
+                )
+            if uid == 202:
+                return SimpleNamespace(
+                    only=lambda *a: SimpleNamespace(
+                        first=lambda: SimpleNamespace(email="other202@example.test", full_name="Other 202")
+                    )
+                )
+            return SimpleNamespace(only=lambda *a: SimpleNamespace(first=lambda: None))
+
+        user_filter.side_effect = user_lookup
+        cam = SimpleNamespace(id=1, name="Vault Cam", location="Vault")
+        alert = SimpleNamespace(
+            id=9909, title="Intrusion", event_type="intrusion", severity="high",
+            location="Vault", camera_id=1, camera=cam, message="Detected in vault",
+            track_id=1, confidence=0.95,
+            detected_at=datetime(2026, 12, 1, 2, 15, 0, tzinfo=dt_tz.utc),
+        )
+        with patch.object(Evidence.objects, "filter") as ev_filter:
+            ev_filter.return_value.values_list.return_value.first.return_value = None
+            ok = send_security_alert_email(101, alert)
+        self.assertTrue(ok)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["owner101@example.test"])
+        self.assertNotIn("other202@example.test", mail.outbox[0].to)
+
+
+

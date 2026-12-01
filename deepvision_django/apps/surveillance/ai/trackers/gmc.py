@@ -29,15 +29,16 @@ class SparseOptFlowGMC:
         if raw_frame is None or cv2 is None:
             return eye
         h, w = raw_frame.shape[:2]
-        if self.downscale > 1:
-            small = cv2.resize(
-                raw_frame,
-                (max(16, w // self.downscale), max(16, h // self.downscale)),
-                interpolation=cv2.INTER_NEAREST,
-            )
+        eff_scale = max(float(self.downscale), w / 320.0) if w > 320 else float(self.downscale)
+        if eff_scale > 1.05:
+            sw = max(16, int(round(w / eff_scale)))
+            sh = max(16, int(round(h / eff_scale)))
+            small = cv2.resize(raw_frame, (sw, sh), interpolation=cv2.INTER_NEAREST)
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+            scale_back_x = w / float(sw)
         else:
             gray = cv2.cvtColor(raw_frame, cv2.COLOR_BGR2GRAY) if raw_frame.ndim == 3 else raw_frame
+            scale_back_x = 1.0
 
         kps = cv2.goodFeaturesToTrack(gray, maxCorners=80, qualityLevel=0.02, minDistance=8, blockSize=3)
         if not self.initialized or self.prev_frame is None or self.prev_kps is None or len(self.prev_kps) < 6:
@@ -64,7 +65,7 @@ class SparseOptFlowGMC:
         warp, inliers = cv2.estimateAffinePartial2D(src_pts, dst_pts, method=cv2.RANSAC)
         if warp is None:
             return eye
-        if self.downscale > 1:
-            warp[:, 2] *= float(self.downscale)
+        if scale_back_x > 1.01:
+            warp[:, 2] *= float(scale_back_x)
         return warp.astype(np.float32)
 

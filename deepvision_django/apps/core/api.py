@@ -667,6 +667,16 @@ def api_reset_password(request):
     user.clear_reset_otp()
     user.save(update_fields=["password_hash", "password_reset_otp_hash", "password_reset_otp_expires_at", "password_reset_otp_attempts", "password_reset_otp_sent_at"])
     log_audit(request, "AUTH_PASSWORD_RESET", "user", resource_id=user.id, description=f"Password reset completed for {user.email}.", user=user)
+    try:
+        from apps.accounts.email_service import send_account_security_email
+        send_account_security_email(
+            user.id,
+            "password_changed",
+            detail="Account password was reset using a verified recovery code.",
+            async_dispatch=True,
+        )
+    except Exception:
+        pass
 
     return JsonResponse({"success": True, "message": "Password successfully reset. You may now log in."})
 
@@ -702,7 +712,7 @@ def api_dashboard_stats(request):
     from django.utils import timezone
     try:
         import psutil
-        cpu_usage = int(round(psutil.cpu_percent(interval=0.05)))
+        cpu_usage = int(round(psutil.cpu_percent(interval=None)))
         mem_usage = int(round(psutil.virtual_memory().percent))
         disk_usage = int(round(psutil.disk_usage('/').percent))
     except Exception:
@@ -710,8 +720,6 @@ def api_dashboard_stats(request):
 
     twenty_four_hours_ago = timezone.now() - datetime.timedelta(hours=24)
     one_hour_ago = timezone.now() - datetime.timedelta(hours=1)
-    events_24h = Alert.objects.filter(user_id=user_id, detected_at__gte=twenty_four_hours_ago).count()
-    alerts_last_1h = Alert.objects.filter(user_id=user_id, detected_at__gte=one_hour_ago).count()
 
     from apps.surveillance.health.health_service import get_live_camera_status, get_user_cameras_health
     user_cameras = list(get_accessible_cameras_qs(request.user))
@@ -722,10 +730,14 @@ def api_dashboard_stats(request):
 
     alert_counts = Alert.objects.filter(user_id=user_id).aggregate(
         new_alerts=Count('id', filter=Q(status__in=['new', 'unresolved', 'active', 'OPEN'])),
-        high_critical=Count('id', filter=Q(severity__in=['high', 'critical', 'HIGH', 'CRITICAL']))
+        high_critical=Count('id', filter=Q(severity__in=['high', 'critical', 'HIGH', 'CRITICAL'])),
+        events_24h=Count('id', filter=Q(detected_at__gte=twenty_four_hours_ago)),
+        alerts_last_1h=Count('id', filter=Q(detected_at__gte=one_hour_ago)),
     )
     new_alerts_count = alert_counts['new_alerts'] or 0
     high_critical_count = alert_counts['high_critical'] or 0
+    events_24h = alert_counts['events_24h'] or 0
+    alerts_last_1h = alert_counts['alerts_last_1h'] or 0
     total_recordings = Recording.objects.filter(user_id=user_id).count()
     total_evidence = Evidence.objects.filter(user_id=user_id).count()
     total_cases = IncidentCase.objects.filter(user_id=user_id).count()
@@ -1704,27 +1716,28 @@ def api_detection_settings(request):
                     if iw is not None and conf_val is not None and hasattr(iw, "tracker") and hasattr(iw.tracker, "confidence_threshold"):
                         iw.tracker.confidence_threshold = float(conf_val)
 
-        rt = inf_reg.get_runtime_settings() if inf_reg else {"confidence_threshold": conf_val or 0.35, "ai_profile": "balanced", "rules": {}}
-        from apps.surveillance.ai.onnx_runtime import get_effective_cpu_count, get_model_profile_catalog
-        from apps.surveillance.ai.model_loader import get_shared_yolo_model
-        shared_m = None
-        try:
-            shared_m = get_shared_yolo_model()
-        except Exception:
-            pass
+        rt = inf_reg.get_runtime_settings() if inf_reg else {"confidence_threshold": conf_val or 0.35, "ai_profile": "lightweight", "rules": {}}
+        from apps.surveillance.ai.onnx_runtime import (
+            get_effective_cpu_count,
+            get_model_profile_catalog,
+            resolve_selected_model_name,
+        )
+        from apps.surveillance.ai.model_loader import peek_shared_yolo_model
+        shared_m = peek_shared_yolo_model()
+        default_model = resolve_selected_model_name(profile_override=rt.get("ai_profile"))
         log_audit(
             request,
             action="DETECTION_SETTINGS_UPDATED",
             resource_type="detection_settings",
-            description=f"Updated confidence_threshold={rt['confidence_threshold']}, ai_profile={rt.get('ai_profile', 'balanced')} and 6 security event rules.",
+            description=f"Updated confidence_threshold={rt['confidence_threshold']}, ai_profile={rt.get('ai_profile', 'lightweight')} and 6 security event rules.",
         )
         return JsonResponse({
             "success": True,
             "message": "Detection threshold and security event rules applied to active pipeline.",
             "confidence_threshold": rt["confidence_threshold"],
-            "ai_profile": rt.get("ai_profile", "balanced"),
-            "active_model": getattr(shared_m, "model_name", "yolo26s.onnx") if shared_m else "yolo26s.onnx",
-            "detector_backend": getattr(shared_m, "backend_id", "unknown") if shared_m else "standby",
+            "ai_profile": rt.get("ai_profile", "lightweight"),
+            "active_model": getattr(shared_m, "model_name", default_model) if shared_m else default_model,
+            "detector_backend": getattr(shared_m, "backend_id", "standby") if shared_m else "standby",
             "effective_cpus": get_effective_cpu_count(),
             "model_catalog": get_model_profile_catalog(),
             "rules": {
@@ -1737,22 +1750,23 @@ def api_detection_settings(request):
             },
         })
 
-    rt = inf_reg.get_runtime_settings() if inf_reg else {"confidence_threshold": 0.35, "ai_profile": "balanced", "rules": {}}
+    rt = inf_reg.get_runtime_settings() if inf_reg else {"confidence_threshold": 0.35, "ai_profile": "lightweight", "rules": {}}
     prof = DetectionProfile.objects.filter(camera_id=primary_cam.id).first() if primary_cam else None
     rt_rules = rt.get("rules", {})
-    from apps.surveillance.ai.onnx_runtime import get_effective_cpu_count, get_model_profile_catalog
-    from apps.surveillance.ai.model_loader import get_shared_yolo_model
-    shared_m = None
-    try:
-        shared_m = get_shared_yolo_model()
-    except Exception:
-        pass
+    from apps.surveillance.ai.onnx_runtime import (
+        get_effective_cpu_count,
+        get_model_profile_catalog,
+        resolve_selected_model_name,
+    )
+    from apps.surveillance.ai.model_loader import peek_shared_yolo_model
+    shared_m = peek_shared_yolo_model()
+    default_model = resolve_selected_model_name(profile_override=rt.get("ai_profile"))
     return JsonResponse({
         "success": True,
         "confidence_threshold": rt.get("confidence_threshold", 0.35),
-        "ai_profile": rt.get("ai_profile", "balanced"),
-        "active_model": getattr(shared_m, "model_name", "yolo26s.onnx") if shared_m else "yolo26s.onnx",
-        "detector_backend": getattr(shared_m, "backend_id", "unknown") if shared_m else "standby",
+        "ai_profile": rt.get("ai_profile", "lightweight"),
+        "active_model": getattr(shared_m, "model_name", default_model) if shared_m else default_model,
+        "detector_backend": getattr(shared_m, "backend_id", "standby") if shared_m else "standby",
         "effective_cpus": get_effective_cpu_count(),
         "model_catalog": get_model_profile_catalog(),
         "rules": {
@@ -2322,10 +2336,16 @@ def api_alerts_list(request):
 
     user_all = Alert.objects.filter(user_id=request.user.id)
     user_cameras = [{"id": c.id, "name": c.name} for c in get_accessible_cameras_qs(request.user).order_by('name')]
-    total_count = user_all.count()
-    new_count = user_all.filter(status='new').count()
-    active_high_count = user_all.filter(status='new', severity__in=['high', 'critical']).count()
-    resolved_count = user_all.filter(status='resolved').count()
+    alert_metrics = user_all.aggregate(
+        total_count=Count('id'),
+        new_count=Count('id', filter=Q(status='new')),
+        active_high_count=Count('id', filter=Q(status='new', severity__in=['high', 'critical'])),
+        resolved_count=Count('id', filter=Q(status='resolved')),
+    )
+    total_count = alert_metrics['total_count'] or 0
+    new_count = alert_metrics['new_count'] or 0
+    active_high_count = alert_metrics['active_high_count'] or 0
+    resolved_count = alert_metrics['resolved_count'] or 0
     with_video_count = user_all.filter(evidence_items__evidence_type='video').distinct().count()
     with_case_count = user_all.filter(incident_cases__isnull=False).distinct().count()
 

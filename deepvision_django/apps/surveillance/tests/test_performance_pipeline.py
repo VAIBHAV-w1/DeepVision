@@ -109,8 +109,9 @@ class BinaryIngestAndDashboardTests(TransactionTestCase):
                             pass
 
     def setUp(self):
-        Camera.objects.all().delete()
-        User.objects.all().delete()
+        with connection.constraint_checks_disabled():
+            Camera.objects.all().delete()
+            User.objects.all().delete()
         self.user = User.objects.create(
             email="perf_test_op@example.com",
             full_name="Perf Operator",
@@ -143,8 +144,9 @@ class BinaryIngestAndDashboardTests(TransactionTestCase):
         except Exception:
             pass
         try:
-            Camera.objects.all().delete()
-            User.objects.all().delete()
+            with connection.constraint_checks_disabled():
+                Camera.objects.all().delete()
+                User.objects.all().delete()
         except Exception:
             pass
         reset_shared_yolo_model()
@@ -203,4 +205,45 @@ class BinaryIngestAndDashboardTests(TransactionTestCase):
             post_data = post_resp.json()
             self.assertEqual(post_data["ai_profile"], "lightweight")
             mock_reload.assert_called_with("lightweight")
+
+    def test_lazy_model_load_status_and_settings_do_not_load_model(self):
+        from apps.ai.engine import get_engine_status
+        from apps.surveillance.ai.model_loader import get_model_load_count
+
+        reset_shared_yolo_model()
+        with patch("apps.surveillance.ai.model_loader.get_shared_yolo_model") as mock_load:
+            status = get_engine_status()
+            resp = self.client.get("/api/settings/detection/")
+            self.assertEqual(resp.status_code, 200)
+            mock_load.assert_not_called()
+            self.assertEqual(get_model_load_count(), 0)
+            self.assertIn("standby", status["yolo_model"])
+
+    def test_health_endpoint_readiness_checks_and_schema_cache(self):
+        from django.test import override_settings
+        from apps.core import views as core_views
+
+        core_views._SCHEMA_CHECK_CACHE.update({"verified": False, "checked_at": 0.0, "tables_count": 0})
+        real_table_names = connection.introspection.table_names
+        call_count = 0
+
+        def counted_table_names(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return real_table_names(*args, **kwargs)
+
+        with override_settings(DEBUG=True):
+            with patch.object(connection.introspection, "table_names", side_effect=counted_table_names):
+                resp1 = self.client.get("/api/health/")
+                resp2 = self.client.get("/api/health/")
+
+        self.assertEqual(resp1.status_code, 200)
+        self.assertEqual(resp2.status_code, 200)
+        data = resp2.json()
+        self.assertIn("readiness", data)
+        self.assertIn("checks", data)
+        for key in ("liveness", "database", "schema", "email", "surveillance_engine"):
+            self.assertIn(key, data["checks"])
+        self.assertEqual(call_count, 1)
+
 

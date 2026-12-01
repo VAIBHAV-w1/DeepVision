@@ -77,16 +77,14 @@ def get_engine_status() -> Dict[str, Any]:
     unique_cam_workers = len(set(cam_reg.workers.values())) if cam_reg.workers else 0
     active_inference = len(set(inf_reg.workers.values())) if inf_reg.workers else 0
 
-    from apps.surveillance.ai.model_loader import get_shared_yolo_model, get_model_load_count
-    shared_m = None
-    try:
-        shared_m = get_shared_yolo_model()
-    except Exception:
-        pass
+    from apps.surveillance.ai.model_loader import peek_shared_yolo_model, get_model_load_count
+    from apps.surveillance.ai.onnx_runtime import resolve_selected_model_name
+    shared_m = peek_shared_yolo_model()
+    selected_name = resolve_selected_model_name()
     model_desc = (
         f"models/{shared_m.model_name} ({shared_m.runtime_kind}: {shared_m.device_detail})"
         if hasattr(shared_m, "model_name")
-        else "models/yolo11n.pt (native singleton)"
+        else f"models/{selected_name} (standby — lazy load on camera start)"
     )
     clip_status = {}
     try:

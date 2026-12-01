@@ -109,6 +109,12 @@ def profile_view(request):
     return render(request, 'profile.html', {'user': request.user})
 
 
+import time as _time
+
+_SCHEMA_CHECK_CACHE = {"verified": False, "tables_count": 0, "checked_at": 0.0}
+_SCHEMA_CHECK_TTL_SECONDS = 60.0
+
+
 def liveness_check_view(request):
     """
     Lightweight process liveness probe (zero database dependency).
@@ -124,12 +130,9 @@ def liveness_check_view(request):
 def health_check_view(request):
     """
     Django Application & System Readiness/Health Endpoint.
-    Checks:
-    1. Django process liveness
-    2. Database connectivity via real query execution (SELECT 1, self-healing once on stale pooled socket)
-    3. Schema readiness (existence of required tables: users, cameras, alerts)
-    4. Serverless environment persistence guarantees
-    5. Canonical surveillance engine reachability & status
+    Distinguishes liveness, database connectivity, cached schema readiness,
+    email delivery readiness, and surveillance engine state cleanly without
+    expensive catalog introspection on every probe.
     """
     db_ok = False
     for attempt in range(2):
@@ -150,16 +153,35 @@ def health_check_view(request):
             db_ok = False
 
     db_vendor = getattr(connection, 'vendor', 'unknown')
-    tables = []
+    tables_count = int(_SCHEMA_CHECK_CACHE.get("tables_count") or 0)
     schema_ready = False
     required_core_tables = {'users', 'cameras', 'alerts'}
 
     if db_ok:
-        try:
-            tables = connection.introspection.table_names()
-            schema_ready = required_core_tables.issubset(set(tables))
-        except Exception:
-            schema_ready = False
+        now_mono = _time.monotonic()
+        force_schema_probe = (request.GET.get("deep") == "1")
+        if (
+            not force_schema_probe
+            and _SCHEMA_CHECK_CACHE.get("verified")
+            and (now_mono - float(_SCHEMA_CHECK_CACHE.get("checked_at") or 0.0)) < _SCHEMA_CHECK_TTL_SECONDS
+        ):
+            schema_ready = True
+        else:
+            try:
+                tables = connection.introspection.table_names()
+                tables_count = len(tables)
+                schema_ready = required_core_tables.issubset(set(tables))
+                if schema_ready:
+                    _SCHEMA_CHECK_CACHE.update({
+                        "verified": True,
+                        "tables_count": tables_count,
+                        "checked_at": now_mono,
+                    })
+                else:
+                    _SCHEMA_CHECK_CACHE["verified"] = False
+            except Exception:
+                schema_ready = False
+                _SCHEMA_CHECK_CACHE["verified"] = False
 
     # Report SMTP or HTTPS email API configuration readiness without exposing credentials.
     from apps.accounts.email_service import get_email_runtime_status
@@ -247,7 +269,7 @@ def health_check_view(request):
         overall_status = "pending_migration"
         http_status = 503
         db_state = "connected"
-        diagnostic = f"Database connected ({db_vendor}), but required tables are missing ({len(tables)} tables found). Schema migration required."
+        diagnostic = f"Database connected ({db_vendor}), but required tables are missing ({tables_count} tables found). Schema migration required."
     elif not email_configuration_complete:
         overall_status = "degraded"
         http_status = 200
@@ -271,17 +293,25 @@ def health_check_view(request):
 
     payload = {
         "status": overall_status,
+        "readiness": "ready" if overall_status == "healthy" else ("degraded" if overall_status == "degraded" else "unavailable"),
         "django_app": "online",
         "database": db_state,
         "database_backend": db_vendor,
         "schema_ready": schema_ready,
-        "tables_count": len(tables),
+        "tables_count": tables_count,
         "diagnostic": diagnostic,
         "surveillance_engine": engine_health.get("status", "unknown"),
         "email_delivery": email_delivery_state,
         "email_provider": email_provider,
         "email_configuration_complete": email_configuration_complete,
         "email_delivery_tested": email_delivery_tested,
+        "checks": {
+            "liveness": "online",
+            "database": db_state,
+            "schema": "ready" if schema_ready else "pending",
+            "email": email_delivery_state,
+            "surveillance_engine": engine_health.get("status", "unknown"),
+        },
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     return JsonResponse(payload, status=http_status)

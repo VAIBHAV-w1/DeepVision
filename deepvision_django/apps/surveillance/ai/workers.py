@@ -26,7 +26,7 @@ from apps.surveillance.ai.anomaly.anomaly_detector import AnomalyDetector
 from apps.surveillance.ai.motion_analyzer import IndependentMotionAnalyzer
 from apps.surveillance.ai.reid import registry
 from apps.surveillance.ai.item_lifecycle import ItemLifecycleManager
-from apps.accounts.email_service import send_security_alert_email
+from apps.accounts.email_service import dispatch_security_alert_email_async, send_security_alert_email
 
 logger = logging.getLogger(__name__)
 
@@ -768,7 +768,9 @@ class InferenceWorker:
                         return
 
                 title = _EVENT_TITLES.get(event_type, _DEFAULT_TITLE)
-                if event.get("zone_name") and event_type in ("restricted_area_entry", "intrusion"):
+                if event_type == "restricted_area_exit":
+                    title = "Restricted Area Exit"
+                if event.get("zone_name") and event_type in ("restricted_area_entry", "restricted_area_exit", "intrusion"):
                     title = f"{title} — {event.get('zone_name')}"
                 elif class_name:
                     title = f"{title} ({class_name.capitalize()})"
@@ -822,17 +824,6 @@ class InferenceWorker:
                     except Exception as notif_err:
                         logger.warning(f"[NOTIFICATION_CREATE_WARN] alert={alert.id}: {notif_err}")
 
-                # Durable non-blocking email delivery with retries & camera recipient support
-                try:
-                    send_security_alert_email(
-                        user_id,
-                        alert,
-                        camera_recipients=cam_cfg.get("notification_recipients"),
-                        force_restricted_recipients=(event_type in ("restricted_area_entry", "intrusion")),
-                    )
-                except Exception:
-                    logger.warning("[ALERT_EMAIL_DELIVERY_FAILED] alert_id=%s", alert.id)
-
                 # Auto Incident Case for critical / high
                 if severity in ("critical", "high"):
                     try:
@@ -854,7 +845,7 @@ class InferenceWorker:
                     except Exception as case_err:
                         logger.warning(f"[AUTO_CASE_WARN] alert={alert.id}: {case_err}")
 
-                # Evidence collection
+                # Start evidence collection BEFORE email dispatch so immediate post-event frames are never delayed by SMTP
                 t_ev = threading.Thread(
                     target=_collect_and_save_evidence,
                     args=(alert.id, target_cam_id, user_id, camera_worker, pre_event_frames, moment_frame),
@@ -862,6 +853,17 @@ class InferenceWorker:
                     name=f"EvidenceCollector-{alert.id}"
                 )
                 t_ev.start()
+
+                # Non-blocking background email dispatch with deduplication & bounded retries
+                try:
+                    dispatch_security_alert_email_async(
+                        user_id,
+                        alert,
+                        camera_recipients=cam_cfg.get("notification_recipients"),
+                        force_restricted_recipients=(event_type in ("restricted_area_entry", "restricted_area_exit", "intrusion")),
+                    )
+                except Exception:
+                    logger.warning("[ALERT_EMAIL_DELIVERY_FAILED] alert_id=%s", alert.id)
 
             except Exception as e:
                 logger.error(f"[ALERT_TRIGGER_ERROR] cam={self.camera_id}: {e}")

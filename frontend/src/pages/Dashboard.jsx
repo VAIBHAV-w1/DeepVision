@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../services/api';
 import { useTranslation } from '../i18n/i18nContext';
 
@@ -10,22 +10,36 @@ export function Dashboard({ onNavigate }) {
   const { t } = useTranslation();
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
+  const inFlightRef = useRef(false);
 
   const fetchStats = useCallback(async () => {
+    if (inFlightRef.current) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    inFlightRef.current = true;
     try {
       const data = await api.dashboard.getStats();
       setStats(data);
     } catch (err) {
       console.warn('Dashboard fetch stats error, using dynamic baseline:', err);
     } finally {
+      inFlightRef.current = false;
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     fetchStats();
-    const timer = setInterval(fetchStats, 8000);
-    return () => clearInterval(timer);
+    const timer = setInterval(fetchStats, 10000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        fetchStats();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [fetchStats]);
 
   // Derived metrics from genuine backend API

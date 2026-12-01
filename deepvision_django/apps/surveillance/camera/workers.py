@@ -64,6 +64,7 @@ class CameraWorker:
         self.consecutive_black_frames = 0
         self.state = "CONNECTING"
         self.is_reconnecting = False
+        self._was_offline_notified = False
         self.last_acquisition_ms = 0.0
         self.acquisition_samples = deque(maxlen=180)
         self.is_browser_pushed = False
@@ -356,6 +357,7 @@ class CameraWorker:
                                 )
                                 if transitioned:
                                     Camera.objects.filter(id__in=transitioned).update(status="offline")
+                                    self._was_offline_notified = True
                                     for cid in transitioned:
                                         try:
                                             send_camera_offline_email(cid, reason="Max capture reconnect attempts exceeded.")
@@ -404,6 +406,25 @@ class CameraWorker:
                     self.capture = new_cap
                     self.is_reconnecting = False
                     self.consecutive_black_frames = 0
+                was_offline = bool(self._was_offline_notified)
+                self._was_offline_notified = False
+                if was_offline:
+                    try:
+                        from apps.cameras.models import Camera
+                        from apps.surveillance.camera.registry import get_camera_registry
+                        from apps.accounts.email_service import send_camera_online_email
+                        bound = set(get_camera_registry().get_bound_camera_ids(self.physical_source_id))
+                        bound.add(self.camera_id)
+                        Camera.objects.filter(id__in=bound, status="offline").update(status="online")
+                        for cid in bound:
+                            threading.Thread(
+                                target=send_camera_online_email,
+                                args=(cid,),
+                                kwargs={"reason": "Camera stream automatically reconnected and operational."},
+                                daemon=True,
+                            ).start()
+                    except Exception:
+                        pass
                 print(f"[CAMERA_WORKER_RECONNECT_SUCCESS] Camera {self.camera_id} reconnected to source {self.cap_source}")
                 return True
         except Exception as rec_err:

@@ -6,6 +6,7 @@ const AuthContext = createContext(null);
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [backendWaking, setBackendWaking] = useState(false);
   const userRef = React.useRef(null);
 
   useEffect(() => {
@@ -13,6 +14,9 @@ export function AuthProvider({ children }) {
   }, [user]);
 
   const checkAuth = async () => {
+    const wakeNoticeTimer = setTimeout(() => {
+      setBackendWaking(true);
+    }, 2500);
     try {
       // Verify active session with backend (allows bounded retries during Render cold-start wakeup)
       const res = await authService.me({ timeout: 22000, maxRetries: 2 }).catch(() => null);
@@ -24,6 +28,8 @@ export function AuthProvider({ children }) {
     } catch (e) {
       setUser(null);
     } finally {
+      clearTimeout(wakeNoticeTimer);
+      setBackendWaking(false);
       // Guaranteed execution: loading state always resolves regardless of code path
       setLoading(false);
     }
@@ -96,6 +102,7 @@ export function AuthProvider({ children }) {
         user,
         isAuthenticated: !!user,
         loading,
+        backendWaking,
         login,
         logout,
         checkAuth,

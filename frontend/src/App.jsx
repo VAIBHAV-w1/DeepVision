@@ -10,6 +10,7 @@ function BackendStatusBanner({ onRecovered }) {
   const [status, setStatus] = useState(null);
   const [probing, setProbing] = useState(false);
   const probingRef = useRef(false);
+  const pollCountRef = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -17,12 +18,15 @@ function BackendStatusBanner({ onRecovered }) {
 
     const verifyHealth = async () => {
       if (!active || probingRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      pollCountRef.current += 1;
       try {
         probingRef.current = true;
         setProbing(true);
         await api.system.live({ timeout: 8000, maxRetries: 0 });
         if (active) {
           setStatus(null);
+          pollCountRef.current = 0;
           if (pollTimer) {
             clearInterval(pollTimer);
             pollTimer = null;
@@ -30,7 +34,17 @@ function BackendStatusBanner({ onRecovered }) {
           if (onRecovered) onRecovered();
         }
       } catch {
-        // Remain visible cleanly until next poll or manual retry succeeds
+        // Bound automatic background wake-up retries to avoid infinite polling loops
+        if (pollCountRef.current >= 6 && pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+          if (active) {
+            setStatus({
+              message: 'Backend server is still unavailable or waking up. Click Retry Now when ready.',
+              retrying: false,
+            });
+          }
+        }
       } finally {
         probingRef.current = false;
         if (active) setProbing(false);
@@ -41,11 +55,13 @@ function BackendStatusBanner({ onRecovered }) {
       if (!active || !ev?.detail) return;
       if (ev.detail.available === true) {
         setStatus(null);
+        pollCountRef.current = 0;
         if (pollTimer) {
           clearInterval(pollTimer);
           pollTimer = null;
         }
       } else if (ev.detail.available === false) {
+        pollCountRef.current = 0;
         setStatus({
           message: ev.detail.message || 'Backend server is waking up or temporarily unreachable. Retrying...',
           retrying: Boolean(ev.detail.retrying),
@@ -257,7 +273,7 @@ function parseRoute() {
 }
 
 function MainApp() {
-  const { isAuthenticated, loading, checkAuth } = useAuth();
+  const { isAuthenticated, loading, backendWaking, checkAuth } = useAuth();
   const [{ page: activePage, params: pageParams }, setRoute] = useState(parseRoute);
   const [unverifiedEmail, setUnverifiedEmail] = useState('');
   const [emailDeliveryWarning, setEmailDeliveryWarning] = useState(false);
@@ -310,7 +326,14 @@ function MainApp() {
         }}
       >
         <div style={{ width: '40px', height: '40px', border: '3px solid var(--border-color, #24324A)', borderTopColor: 'var(--dv-cyan-500, #00E5FF)', borderRadius: '50%', animation: 'spin 1s linear infinite' }}></div>
-        <div style={{ fontSize: '0.9rem', color: 'var(--text-muted, #64748B)' }}>Initializing DeepVision SOC...</div>
+        <div style={{ fontSize: '0.92rem', color: 'var(--text-main, #f8fafc)', fontWeight: 600 }}>
+          {backendWaking ? 'Waking up DeepVision backend server...' : 'Initializing DeepVision SOC...'}
+        </div>
+        {backendWaking && (
+          <div style={{ fontSize: '0.78rem', color: 'var(--text-muted, #94A3B8)', maxWidth: '380px', textAlign: 'center', lineHeight: 1.45 }}>
+            Render free-tier instances hibernate after idle periods and may take 15–30 seconds to resume.
+          </div>
+        )}
       </div>
     );
   }

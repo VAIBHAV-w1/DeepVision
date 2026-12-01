@@ -1,14 +1,25 @@
-"""Django-backed email delivery for authentication and security alerts."""
+"""Django-backed email delivery for authentication, surveillance alerts, and system notifications."""
 import json
 import logging
 import os
-import urllib.request
+import threading
+import time
 import urllib.error
-from html import escape
+import urllib.request
+from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives, get_connection
 from django.utils.html import strip_tags
+
+from apps.accounts.email_templates import (
+    build_account_security_email,
+    build_admin_notification_email,
+    build_auth_otp_email,
+    build_camera_status_email,
+    build_incident_status_email,
+    build_security_alert_email,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -20,20 +31,29 @@ _EMAIL_RUNTIME_STATUS = {
     "last_message_id": None,   # Provider message ID (e.g. Resend email id) if returned
     "last_error_code": None,   # HTTP status code or error category string
 }
+_STATUS_LOCK = threading.Lock()
+_NON_RETRYABLE_ERROR_CODES = frozenset({
+    "CONFIG_INCOMPLETE",
+    "HTTP_400",
+    "HTTP_401",
+    "HTTP_403",
+})
 
 
 def get_email_runtime_status():
     """Returns a copy of the process-local email delivery runtime telemetry."""
-    return dict(_EMAIL_RUNTIME_STATUS)
+    with _STATUS_LOCK:
+        return dict(_EMAIL_RUNTIME_STATUS)
 
 
 def reset_email_runtime_status():
     """Resets runtime email telemetry (used for deterministic test isolation)."""
-    _EMAIL_RUNTIME_STATUS["tested"] = False
-    _EMAIL_RUNTIME_STATUS["last_status"] = None
-    _EMAIL_RUNTIME_STATUS["last_provider"] = None
-    _EMAIL_RUNTIME_STATUS["last_message_id"] = None
-    _EMAIL_RUNTIME_STATUS["last_error_code"] = None
+    with _STATUS_LOCK:
+        _EMAIL_RUNTIME_STATUS["tested"] = False
+        _EMAIL_RUNTIME_STATUS["last_status"] = None
+        _EMAIL_RUNTIME_STATUS["last_provider"] = None
+        _EMAIL_RUNTIME_STATUS["last_message_id"] = None
+        _EMAIL_RUNTIME_STATUS["last_error_code"] = None
 
 
 def _record_delivery_outcome(status_or_accepted, provider: str, error_code=None, message_id=None):
@@ -41,32 +61,34 @@ def _record_delivery_outcome(status_or_accepted, provider: str, error_code=None,
         status = "provider_accepted" if status_or_accepted else "failed"
     else:
         status = status_or_accepted
-    _EMAIL_RUNTIME_STATUS["tested"] = True
-    _EMAIL_RUNTIME_STATUS["last_status"] = status
-    _EMAIL_RUNTIME_STATUS["last_provider"] = provider
-    _EMAIL_RUNTIME_STATUS["last_message_id"] = message_id if status in ("provider_accepted", "delivered") else None
-    _EMAIL_RUNTIME_STATUS["last_error_code"] = None if status in ("provider_accepted", "delivered") else error_code
+    with _STATUS_LOCK:
+        _EMAIL_RUNTIME_STATUS["tested"] = True
+        _EMAIL_RUNTIME_STATUS["last_status"] = status
+        _EMAIL_RUNTIME_STATUS["last_provider"] = provider
+        _EMAIL_RUNTIME_STATUS["last_message_id"] = message_id if status in ("provider_accepted", "delivered") else None
+        _EMAIL_RUNTIME_STATUS["last_error_code"] = None if status in ("provider_accepted", "delivered") else error_code
 
 
 def confirm_email_delivered(provider: str = None, message_id: str = None):
     """Records verified delivery evidence (e.g. from provider webhook or verified receipt)."""
-    _EMAIL_RUNTIME_STATUS["tested"] = True
-    _EMAIL_RUNTIME_STATUS["last_status"] = "delivered"
-    if provider:
-        _EMAIL_RUNTIME_STATUS["last_provider"] = provider
-    if message_id:
-        _EMAIL_RUNTIME_STATUS["last_message_id"] = message_id
-    _EMAIL_RUNTIME_STATUS["last_error_code"] = None
+    with _STATUS_LOCK:
+        _EMAIL_RUNTIME_STATUS["tested"] = True
+        _EMAIL_RUNTIME_STATUS["last_status"] = "delivered"
+        if provider:
+            _EMAIL_RUNTIME_STATUS["last_provider"] = provider
+        if message_id:
+            _EMAIL_RUNTIME_STATUS["last_message_id"] = message_id
+        _EMAIL_RUNTIME_STATUS["last_error_code"] = None
 
 
-def _send_via_http_api(recipient_email, subject, html_content):
+def _send_via_http_api(recipient_email, subject, html_content, text_content=None):
     """
     HTTPS port-443 email delivery fallback for cloud platforms (such as Render free tier)
     that block outbound SMTP ports 25/465/587.
     Supports Resend, Brevo, or SendGrid when configured via environment variables.
     """
     from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "") or os.getenv("MAIL_DEFAULT_SENDER", "") or "noreply@deepvision.internal"
-    text_body = strip_tags(html_content)
+    text_body = text_content if isinstance(text_content, str) and text_content.strip() else strip_tags(html_content)
 
     resend_key = os.getenv("RESEND_API_KEY", "").strip()
     if resend_key:
@@ -180,7 +202,7 @@ def _send_via_http_api(recipient_email, subject, html_content):
     return False
 
 
-def _send_email(recipient_email, subject, html_content):
+def _send_email(recipient_email, subject, html_content, text_content=None):
     """Send through configured HTTPS email API (preferred in cloud containers) or Django's email backend."""
     email_backend = getattr(settings, "EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend")
     has_http_api = bool(
@@ -188,15 +210,16 @@ def _send_email(recipient_email, subject, html_content):
         or os.environ.get("BREVO_API_KEY", "").strip()
         or os.environ.get("SENDGRID_API_KEY", "").strip()
     )
+    text_body = text_content if isinstance(text_content, str) and text_content.strip() else strip_tags(html_content)
 
     # Prefer HTTPS API over raw SMTP when running with default SMTP backend and an HTTPS API key is present
     if email_backend == "django.core.mail.backends.smtp.EmailBackend" and has_http_api:
-        if _send_via_http_api(recipient_email, subject, html_content):
+        if _send_via_http_api(recipient_email, subject, html_content, text_content=text_body):
             return True
 
     if not all((settings.EMAIL_HOST, settings.EMAIL_HOST_USER,
                 settings.EMAIL_HOST_PASSWORD, settings.DEFAULT_FROM_EMAIL)):
-        if _send_via_http_api(recipient_email, subject, html_content):
+        if _send_via_http_api(recipient_email, subject, html_content, text_content=text_body):
             return True
         if not has_http_api:
             _record_delivery_outcome("failed", "smtp", "CONFIG_INCOMPLETE")
@@ -210,7 +233,7 @@ def _send_email(recipient_email, subject, html_content):
         )
         message = EmailMultiAlternatives(
             subject=subject,
-            body=strip_tags(html_content),
+            body=text_body,
             from_email=settings.DEFAULT_FROM_EMAIL,
             to=[recipient_email],
             connection=connection,
@@ -219,7 +242,7 @@ def _send_email(recipient_email, subject, html_content):
         sent_count = message.send(fail_silently=False)
         if sent_count != 1:
             logger.warning("Email backend did not accept the message (type=%s).", subject)
-            if _send_via_http_api(recipient_email, subject, html_content):
+            if _send_via_http_api(recipient_email, subject, html_content, text_content=text_body):
                 return True
             _record_delivery_outcome("failed", "smtp", "REJECTED")
             return False
@@ -229,11 +252,21 @@ def _send_email(recipient_email, subject, html_content):
     except Exception:
         # SMTP exceptions can contain provider details; keep credentials and
         # recipient data out of logs and try HTTPS API fallback before failing.
-        if _send_via_http_api(recipient_email, subject, html_content):
+        if _send_via_http_api(recipient_email, subject, html_content, text_content=text_body):
             return True
         _record_delivery_outcome("failed", "smtp", "SMTP_ERROR")
         logger.warning("Email delivery failed (type=%s).", subject)
         return False
+
+
+def _invoke_send_email(recipient_email, subject, html_content, text_content=None) -> bool:
+    """Preserves compatibility with unit tests that mock 3-arg `_send_email(recipient, subject, html)`."""
+    if text_content is not None:
+        try:
+            return bool(_send_email(recipient_email, subject, html_content, text_content=text_content))
+        except TypeError:
+            return bool(_send_email(recipient_email, subject, html_content))
+    return bool(_send_email(recipient_email, subject, html_content))
 
 
 def _send_email_tracked(
@@ -241,11 +274,13 @@ def _send_email_tracked(
     subject,
     html_content,
     *,
+    text_content=None,
     category="security_alert",
     user_id=None,
     camera_id=None,
     alert_id=None,
     severity=None,
+    idem_extra=None,
     max_attempts=2,
     async_retries=False,
 ):
@@ -253,15 +288,14 @@ def _send_email_tracked(
     Sends email with durable delivery audit tracking, idempotency protection,
     and bounded retries on transient SMTP/network errors.
     """
-    import threading
-    import time
     from apps.notifications.delivery_service import (
         build_idempotency_key,
         create_or_update_delivery_record,
         was_already_delivered,
     )
 
-    idem_extra = f"{subject}:{int(time.time() // 60)}" if alert_id is None else None
+    if idem_extra is None and alert_id is None:
+        idem_extra = f"{subject}:{int(time.time() // 60)}"
     idem_key = build_idempotency_key(category, recipient_email, alert_id=alert_id, extra=idem_extra)
     if alert_id is not None and was_already_delivered(idem_key):
         return True
@@ -281,9 +315,8 @@ def _send_email_tracked(
     )
 
     def _try_once(attempt_num: int) -> bool:
-        ok = _send_email(recipient_email, subject, html_content)
+        ok = _invoke_send_email(recipient_email, subject, html_content, text_content=text_content)
         rt = get_email_runtime_status()
-        err_code = rt.get("last_error_code")
         provider = rt.get("last_provider")
         msg_id = rt.get("last_message_id")
         if ok:
@@ -310,11 +343,11 @@ def _send_email_tracked(
     if _try_once(1):
         return True
 
-    err_code = get_email_runtime_status().get("last_error_code")
-    provider = get_email_runtime_status().get("last_provider")
+    rt = get_email_runtime_status()
+    err_code = rt.get("last_error_code")
+    provider = rt.get("last_provider")
 
-    # Never retry permanent incomplete-config failures
-    if err_code == "CONFIG_INCOMPLETE" or max_attempts <= 1:
+    if err_code in _NON_RETRYABLE_ERROR_CODES or max_attempts <= 1:
         create_or_update_delivery_record(
             delivery_id=delivery_id,
             idempotency_key=idem_key,
@@ -352,50 +385,58 @@ def _send_email_tracked(
         )
 
         def _bg_retry(attempt_idx: int):
-            if _try_once(attempt_idx):
-                return
-            next_err = get_email_runtime_status().get("last_error_code")
-            next_prov = get_email_runtime_status().get("last_provider")
-            if attempt_idx < max_attempts and next_err != "CONFIG_INCOMPLETE":
-                create_or_update_delivery_record(
-                    delivery_id=delivery_id,
-                    idempotency_key=idem_key,
-                    category=category,
-                    recipient=recipient_email,
-                    subject=subject,
-                    status="retry_scheduled",
-                    attempts=attempt_idx,
-                    max_attempts=max_attempts,
-                    provider=next_prov,
-                    error_code=next_err,
-                    user_id=user_id,
-                    camera_id=camera_id,
-                    alert_id=alert_id,
-                    severity=severity,
-                )
-                delay = min(4.0, 0.5 * (2 ** (attempt_idx - 1)))
-                t = threading.Timer(delay, _bg_retry, args=(attempt_idx + 1,))
-                t.daemon = True
-                t.start()
-            else:
-                create_or_update_delivery_record(
-                    delivery_id=delivery_id,
-                    idempotency_key=idem_key,
-                    category=category,
-                    recipient=recipient_email,
-                    subject=subject,
-                    status="failed",
-                    attempts=attempt_idx,
-                    max_attempts=max_attempts,
-                    provider=next_prov,
-                    error_code=next_err or "MAX_RETRIES_EXCEEDED",
-                    user_id=user_id,
-                    camera_id=camera_id,
-                    alert_id=alert_id,
-                    severity=severity,
-                )
+            try:
+                if _try_once(attempt_idx):
+                    return
+                next_rt = get_email_runtime_status()
+                next_err = next_rt.get("last_error_code")
+                next_prov = next_rt.get("last_provider")
+                if attempt_idx < max_attempts and next_err not in _NON_RETRYABLE_ERROR_CODES:
+                    create_or_update_delivery_record(
+                        delivery_id=delivery_id,
+                        idempotency_key=idem_key,
+                        category=category,
+                        recipient=recipient_email,
+                        subject=subject,
+                        status="retry_scheduled",
+                        attempts=attempt_idx,
+                        max_attempts=max_attempts,
+                        provider=next_prov,
+                        error_code=next_err,
+                        user_id=user_id,
+                        camera_id=camera_id,
+                        alert_id=alert_id,
+                        severity=severity,
+                    )
+                    delay = min(4.0, 0.5 * (2 ** (attempt_idx - 1)))
+                    t = threading.Timer(delay, _bg_retry, args=(attempt_idx + 1,))
+                    t.daemon = True
+                    t.start()
+                else:
+                    create_or_update_delivery_record(
+                        delivery_id=delivery_id,
+                        idempotency_key=idem_key,
+                        category=category,
+                        recipient=recipient_email,
+                        subject=subject,
+                        status="failed",
+                        attempts=attempt_idx,
+                        max_attempts=max_attempts,
+                        provider=next_prov,
+                        error_code=next_err or "MAX_RETRIES_EXCEEDED",
+                        user_id=user_id,
+                        camera_id=camera_id,
+                        alert_id=alert_id,
+                        severity=severity,
+                    )
+            finally:
+                try:
+                    from django.db import connection
+                    connection.close()
+                except Exception:
+                    pass
 
-        timer = threading.Timer(0.4, _bg_retry, args=(2,))
+        timer = threading.Timer(0.35, _bg_retry, args=(2,))
         timer.daemon = True
         timer.start()
         return False
@@ -425,111 +466,232 @@ def _send_email_tracked(
     return False
 
 
-def _otp_email(greeting, intro, otp, accent="#2b5c8f"):
-    safe_greeting = escape(greeting)
-    safe_otp = escape(str(otp))
-    return f"""
-    <html><body style="font-family:Arial,sans-serif;padding:20px;color:#333;line-height:1.6">
-      <h2 style="color:{accent};border-bottom:2px solid {accent};padding-bottom:10px">DeepVision</h2>
-      <p>{safe_greeting}</p><p>{intro}</p>
-      <p style="font-size:28px;font-weight:bold;background:#f4f6f9;padding:15px 25px;display:inline-block;letter-spacing:4px;border-radius:6px;border:1px solid #e1e4e8;color:{accent}">{safe_otp}</p>
-      <p>This code expires in 15 minutes. If you did not request it, you can ignore this email.</p>
-      <hr style="border:0;border-top:1px solid #eee;margin-top:30px">
-      <p style="font-size:11px;color:#999">Automated message. Please do not reply.</p>
-    </body></html>"""
-
-
 def send_verification_email(recipient_email, otp, full_name=None):
-    greeting = f"Hello {full_name}," if full_name else "Hello,"
-    body = _otp_email(greeting, "Use this code to verify your DeepVision email address:", otp)
+    subject, html_body, text_body = build_auth_otp_email("otp_verification", otp, full_name=full_name)
     return _send_email_tracked(
         recipient_email,
-        "DeepVision - Email Verification",
-        body,
+        subject,
+        html_body,
+        text_content=text_body,
         category="otp_verification",
+        idem_extra=f"otp_verify:{otp}:{int(time.time() // 30)}",
         max_attempts=2,
         async_retries=False,
     )
 
 
 def send_password_reset_email(recipient_email, otp, full_name=None):
-    greeting = f"Hello {full_name}," if full_name else "Hello,"
-    body = _otp_email(
-        greeting,
-        "Use this code to continue resetting your DeepVision password:",
-        otp,
-        accent="#b42318",
-    )
+    subject, html_body, text_body = build_auth_otp_email("password_reset", otp, full_name=full_name)
     return _send_email_tracked(
         recipient_email,
-        "DeepVision - Password Reset Verification",
-        body,
+        subject,
+        html_body,
+        text_content=text_body,
         category="password_reset",
+        idem_extra=f"pw_reset:{otp}:{int(time.time() // 30)}",
         max_attempts=2,
         async_retries=False,
     )
 
 
 def send_login_otp_email(recipient_email, otp, full_name=None):
-    greeting = f"Hello {full_name}," if full_name else "Hello,"
-    body = _otp_email(greeting, "Use this code to complete your DeepVision sign-in:", otp)
+    subject, html_body, text_body = build_auth_otp_email("login_otp", otp, full_name=full_name)
     return _send_email_tracked(
         recipient_email,
-        "DeepVision - Sign-In Verification Code",
-        body,
+        subject,
+        html_body,
+        text_content=text_body,
         category="login_otp",
+        idem_extra=f"login_otp:{otp}:{int(time.time() // 30)}",
         max_attempts=2,
         async_retries=False,
     )
 
 
 def send_test_email(recipient_email, full_name=None, user_id=None):
-    greeting = f"Hello {escape(full_name)}," if full_name else "Hello,"
-    body = f"""
-    <html><body style="font-family:Arial,sans-serif;padding:20px;color:#333;line-height:1.6">
-      <h2 style="color:#0891b2;border-bottom:2px solid #0891b2;padding-bottom:10px">DeepVision Surveillance</h2>
-      <p>{greeting}</p>
-      <p>This is a confirmation message verifying that DeepVision security alert and OTP email notifications are working cleanly.</p>
-      <p style="font-size:12px;color:#64748b">You can customize severity filters, event types, and camera alert recipients inside Notification Settings.</p>
-    </body></html>"""
+    subject, html_body, text_body = build_admin_notification_email(
+        recipient_name=full_name,
+        title="Notification Delivery Test",
+        message="This confirmation verifies that DeepVision security alerts, restricted-area notices, and authentication emails are operating cleanly.",
+        severity="medium",
+        category_label="Notification System Check",
+        subject_prefix="DeepVision",
+        extra_rows=[("Delivery Mode", "HTML + Plain Text"), ("Channel", "Configured Email Backend")],
+    )
     return _send_email_tracked(
         recipient_email,
-        "DeepVision - Notification Delivery Test",
-        body,
+        subject,
+        html_body,
+        text_content=text_body,
         category="test_email",
         user_id=user_id,
+        idem_extra=f"test:{int(time.time() // 10)}:{recipient_email}",
         max_attempts=2,
         async_retries=False,
     )
 
 
-def send_security_alert_email(user_id, alert, camera_recipients=None, force_restricted_recipients=False):
-    """Email opted-in security alerts using notification preferences and optional camera recipients."""
+def send_admin_notification_email(
+    recipient_email,
+    *,
+    title,
+    message,
+    severity="medium",
+    full_name=None,
+    user_id=None,
+    extra_rows=None,
+    async_retries=True,
+):
+    """Sends customized administrative notification emails with clean template & bounded retries."""
+    if not recipient_email:
+        return False
+    subject, html_body, text_body = build_admin_notification_email(
+        recipient_name=full_name,
+        title=title,
+        message=message,
+        severity=severity,
+        category_label="Administrative Notification",
+        subject_prefix="DeepVision Admin",
+        extra_rows=extra_rows,
+    )
+    return _send_email_tracked(
+        recipient_email,
+        subject,
+        html_body,
+        text_content=text_body,
+        category="admin_notification",
+        user_id=user_id,
+        severity=severity,
+        idem_extra=f"admin:{title}:{int(time.time() // 60)}",
+        max_attempts=3,
+        async_retries=async_retries,
+    )
+
+
+def send_account_security_email(user_id, event_kind, detail="", ip_address="", async_dispatch=False):
+    """Notifies user on account security changes (e.g., password reset completed)."""
+    def _deliver():
+        try:
+            from apps.accounts.models import User
+            user = User.objects.filter(id=user_id, is_active=True).only("email", "full_name").first()
+            if not user or not user.email:
+                return False
+            subject, html_body, text_body = build_account_security_email(
+                event_kind,
+                full_name=getattr(user, "full_name", None),
+                detail=detail,
+                ip_address=ip_address,
+            )
+            return _send_email_tracked(
+                user.email,
+                subject,
+                html_body,
+                text_content=text_body,
+                category="account_security",
+                user_id=user_id,
+                severity="high" if event_kind == "password_changed" else "medium",
+                idem_extra=f"acct:{event_kind}:{user_id}:{int(time.time() // 60)}",
+                max_attempts=2,
+                async_retries=True,
+            )
+        except Exception:
+            logger.warning("[ACCOUNT_SECURITY_EMAIL_WARN] user_id=%s", user_id)
+            return False
+        finally:
+            if async_dispatch:
+                try:
+                    from django.db import connection
+                    connection.close()
+                except Exception:
+                    pass
+
+    if async_dispatch:
+        t = threading.Thread(target=_deliver, daemon=True, name=f"AcctSecEmail-{user_id}")
+        t.start()
+        return True
+    return _deliver()
+
+
+_ALERT_EVENT_COOLDOWN_LOCK = threading.Lock()
+_ALERT_REPEAT_WINDOW = {}  # (camera_id, zone_or_event) -> [timestamps]
+
+
+def _compute_repeat_count(camera_id, event_type: str, zone_name: str, now_ts: float) -> int:
+    if not camera_id or event_type not in ("restricted_area_entry", "intrusion"):
+        return 1
+    key = (int(camera_id), str(zone_name or event_type).strip().lower())
+    window_sec = 900.0  # 15 minutes escalation window
+    with _ALERT_EVENT_COOLDOWN_LOCK:
+        hist = [ts for ts in _ALERT_REPEAT_WINDOW.get(key, ()) if (now_ts - ts) <= window_sec]
+        hist.append(now_ts)
+        _ALERT_REPEAT_WINDOW[key] = hist[-25:]
+        return len(hist)
+
+
+def send_security_alert_email(
+    user_id,
+    alert,
+    camera_recipients=None,
+    force_restricted_recipients=False,
+    evidence_url=None,
+):
+    """
+    Emails opted-in security alerts with per-category templates, restricted-area
+    distinction (entry / exit / repeated detection / intrusion), deduplication,
+    and per-camera recipients.
+    """
     from apps.accounts.models import User
     from apps.cameras.surveillance_config import get_camera_surveillance_config, normalize_recipients
     from apps.notifications.models import NotificationPreference
 
     severity = (getattr(alert, "severity", None) or "").lower()
-    if severity not in {"medium", "high", "critical"}:
+    event_type = (getattr(alert, "event_type", None) or "").lower()
+    if severity not in {"medium", "high", "critical"} and event_type != "restricted_area_exit":
         return False
 
+    cam_id = getattr(alert, "camera_id", None)
+    cam_cfg = get_camera_surveillance_config(cam_id) if cam_id else {}
     preferences = NotificationPreference.objects.filter(user_id=user_id).first()
 
-    # Check severity threshold (high/critical by default, plus medium if opted in cleanly)
+    # Low-severity operational noise never emails unless explicitly opted into notify_low,
+    # OR directional restricted_area_exit rule is active under notify_restricted_entry.
+    exit_opted_in = (
+        event_type == "restricted_area_exit"
+        and (
+            (preferences is None and cam_cfg.get("entry_direction") in ("exit", "outward"))
+            or (
+                preferences is not None
+                and preferences.enabled
+                and getattr(preferences, "notify_restricted_entry", True)
+                and (
+                    getattr(preferences, "notify_low", False)
+                    or cam_cfg.get("entry_direction") in ("exit", "outward")
+                    or force_restricted_recipients
+                )
+            )
+        )
+    )
+    if severity not in {"medium", "high", "critical"}:
+        if not (severity == "low" and ((preferences and getattr(preferences, "notify_low", False)) or exit_opted_in)):
+            return False
+
     allowed_severities = {"high", "critical"}
     if preferences and getattr(preferences, "notify_medium", False):
         allowed_severities.add("medium")
+    if (preferences and getattr(preferences, "notify_low", False)) or exit_opted_in:
+        allowed_severities.add("low")
     if severity not in allowed_severities:
         return False
 
     user_email_enabled = True
     if preferences:
         if not preferences.enabled or not getattr(preferences, f"notify_{severity}", False):
-            user_email_enabled = False
-        event_type = (getattr(alert, "event_type", None) or "").lower()
+            if not exit_opted_in:
+                user_email_enabled = False
         event_preference = {
             "loitering": "notify_loitering",
             "restricted_area_entry": "notify_restricted_entry",
+            "restricted_area_exit": "notify_restricted_entry",
             "intrusion": "notify_restricted_entry",
             "unusual_movement": "notify_unusual_movement",
             "rapid_movement": "notify_unusual_movement",
@@ -538,8 +700,6 @@ def send_security_alert_email(user_id, alert, camera_recipients=None, force_rest
         if event_preference and not getattr(preferences, event_preference, False):
             user_email_enabled = False
 
-    cam_id = getattr(alert, "camera_id", None)
-    cam_cfg = get_camera_surveillance_config(cam_id) if cam_id else {}
     configured_cam_recipients = normalize_recipients(
         camera_recipients if camera_recipients is not None else cam_cfg.get("notification_recipients")
     )
@@ -564,37 +724,56 @@ def send_security_alert_email(user_id, alert, camera_recipients=None, force_rest
 
     cam_obj = getattr(alert, "camera", None)
     cam_name = getattr(cam_obj, "name", None) or (f"Camera #{cam_id}" if cam_id else "System")
-    cam_location = getattr(cam_obj, "location", None) or getattr(alert, "location", None) or "Monitored Area"
-    detected_str = ""
-    if getattr(alert, "detected_at", None):
-        try:
-            detected_str = alert.detected_at.strftime("%Y-%m-%d %H:%M:%S UTC")
-        except Exception:
-            detected_str = str(alert.detected_at)
+    zone_name = None
+    raw_loc = getattr(alert, "location", None)
+    if event_type in ("restricted_area_entry", "restricted_area_exit", "intrusion") and raw_loc:
+        zone_name = str(raw_loc)
+    cam_location = getattr(cam_obj, "location", None) or raw_loc or "Monitored Area"
 
-    title = escape(alert.title or "Security event")
-    safe_cam = escape(str(cam_name))
-    safe_loc = escape(str(cam_location))
-    message = escape(alert.message or "A security event requires review.")
-    event_id_str = escape(str(getattr(alert, "id", "")))
-    subject = f"DeepVision {severity.upper()} security alert"
-    body = f"""<html><body style="font-family:Arial,sans-serif;color:#222;line-height:1.6">
-      <h2>DeepVision security alert</h2><p><strong>{escape(severity.upper())}</strong>: {title}</p>
-      <p>{message}</p>
-      <p>Camera: {safe_cam} ({safe_loc}) · Event #{event_id_str}{(' · ' + escape(detected_str)) if detected_str else ''}</p>
-      <p>Sign in to DeepVision to review this event and its evidence.</p>
-    </body></html>"""
+    alert_id = getattr(alert, "id", None)
+    resolved_evidence_url = evidence_url
+    if not resolved_evidence_url and alert_id is not None:
+        try:
+            from apps.evidence.models import Evidence
+            ev_id = (
+                Evidence.objects.filter(alert_id=alert_id, evidence_type="snapshot")
+                .values_list("id", flat=True)
+                .first()
+            )
+            if ev_id:
+                resolved_evidence_url = f"/evidence/{int(ev_id)}/preview/"
+        except Exception:
+            resolved_evidence_url = None
+
+    repeat_count = _compute_repeat_count(cam_id, event_type, zone_name or "", time.time())
+    subject, html_body, text_body = build_security_alert_email(
+        alert_id=alert_id,
+        event_type=event_type,
+        severity=severity,
+        title=getattr(alert, "title", None) or "",
+        message=getattr(alert, "message", None) or "A security event requires review.",
+        camera_name=str(cam_name),
+        camera_location=str(cam_location),
+        camera_id=cam_id,
+        zone_name=zone_name,
+        detected_at=getattr(alert, "detected_at", None),
+        confidence=getattr(alert, "confidence", None),
+        track_id=getattr(alert, "track_id", None),
+        repeat_count=repeat_count,
+        evidence_url=resolved_evidence_url,
+    )
 
     any_sent = False
     for target_email in recipients:
         if _send_email_tracked(
             target_email,
             subject,
-            body,
-            category="security_alert",
+            html_body,
+            text_content=text_body,
+            category=f"security_alert:{event_type or 'general'}" if event_type in ("restricted_area_entry", "restricted_area_exit", "intrusion") else "security_alert",
             user_id=user_id,
             camera_id=cam_id,
-            alert_id=getattr(alert, "id", None),
+            alert_id=alert_id,
             severity=severity,
             max_attempts=3,
             async_retries=True,
@@ -603,22 +782,75 @@ def send_security_alert_email(user_id, alert, camera_recipients=None, force_rest
     return any_sent
 
 
+def dispatch_security_alert_email_async(
+    user_id,
+    alert,
+    camera_recipients=None,
+    force_restricted_recipients=False,
+    evidence_url=None,
+):
+    """Enqueues security alert email on a background thread in <1ms without stalling inference or evidence capture."""
+    def _worker():
+        try:
+            send_security_alert_email(
+                user_id,
+                alert,
+                camera_recipients=camera_recipients,
+                force_restricted_recipients=force_restricted_recipients,
+                evidence_url=evidence_url,
+            )
+        except Exception:
+            logger.warning("[ALERT_EMAIL_ASYNC_WARN] alert_id=%s", getattr(alert, "id", None))
+        finally:
+            try:
+                from django.db import connection
+                connection.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_worker, daemon=True, name=f"AlertEmail-{getattr(alert, 'id', 'x')}")
+    t.start()
+    return True
+
+
+def _resolve_camera_system_recipients(camera):
+    from apps.accounts.models import User
+    from apps.cameras.surveillance_config import get_camera_surveillance_config, normalize_recipients
+    from apps.notifications.models import NotificationPreference
+
+    preferences = NotificationPreference.objects.filter(user_id=camera.user_id).first()
+    user_email_enabled = True
+    if preferences and (not preferences.enabled or not getattr(preferences, "notify_system_events", True)):
+        user_email_enabled = False
+
+    cam_cfg = get_camera_surveillance_config(camera.id)
+    cam_recipients = normalize_recipients(cam_cfg.get("notification_recipients"))
+
+    recipients = []
+    seen = set()
+    if user_email_enabled:
+        owner = User.objects.filter(id=camera.user_id, is_active=True).only("email").first()
+        if owner and owner.email and owner.email.lower() not in seen:
+            seen.add(owner.email.lower())
+            recipients.append(owner.email)
+    for rec in cam_recipients:
+        if rec.lower() not in seen:
+            seen.add(rec.lower())
+            recipients.append(rec)
+    return recipients
+
+
 def send_camera_offline_email(camera_id, reason="Camera stream disconnected or unreachable", cooldown_seconds=300):
     """
     Sends deduplicated camera-offline alert emails to the camera owner (if notify_system_events
     and enabled are active) and configured per-camera notification_recipients.
     """
-    import time
-    from apps.accounts.models import User
     from apps.cameras.models import Camera
-    from apps.cameras.surveillance_config import get_camera_surveillance_config, normalize_recipients
-    from apps.notifications.models import NotificationPreference
 
     cam = Camera.objects.filter(id=camera_id, is_active=True).first()
     if not cam:
         return False
 
-    # Process-local cooldown to suppress repeated camera-offline notifications during flapping
     now_ts = time.time()
     cache = getattr(send_camera_offline_email, "_cooldown_cache", None)
     if cache is None:
@@ -628,54 +860,165 @@ def send_camera_offline_email(camera_id, reason="Camera stream disconnected or u
     if last_sent is not None and (now_ts - last_sent) < float(cooldown_seconds):
         return False
 
-    preferences = NotificationPreference.objects.filter(user_id=cam.user_id).first()
-    user_email_enabled = True
-    if preferences and (not preferences.enabled or not getattr(preferences, "notify_system_events", True)):
-        user_email_enabled = False
-
-    cam_cfg = get_camera_surveillance_config(camera_id)
-    cam_recipients = normalize_recipients(cam_cfg.get("notification_recipients"))
-
-    recipients = []
-    seen = set()
-    if user_email_enabled:
-        owner = User.objects.filter(id=cam.user_id, is_active=True).only("email").first()
-        if owner and owner.email and owner.email.lower() not in seen:
-            seen.add(owner.email.lower())
-            recipients.append(owner.email)
-    for rec in cam_recipients:
-        if rec.lower() not in seen:
-            seen.add(rec.lower())
-            recipients.append(rec)
-
+    recipients = _resolve_camera_system_recipients(cam)
     if not recipients:
         return False
 
     cache[int(camera_id)] = now_ts
-    safe_name = escape(cam.name or f"Camera #{cam.id}")
-    safe_loc = escape(cam.location or "Default Zone")
-    safe_reason = escape(str(reason or "Stream unreachable"))
-    subject = f"DeepVision Camera Offline Alert — {cam.name or f'Camera #{cam.id}'}"
-    body = f"""<html><body style="font-family:Arial,sans-serif;color:#222;line-height:1.6">
-      <h2 style="color:#b42318">DeepVision Camera Offline</h2>
-      <p><strong>Camera:</strong> {safe_name} ({safe_loc})</p>
-      <p><strong>Status:</strong> Unexpectedly Offline</p>
-      <p><strong>Detail:</strong> {safe_reason}</p>
-      <p>Check camera connectivity or reconnect from the DeepVision Camera Management workspace.</p>
-    </body></html>"""
+    # Clear online cooldown so a genuine subsequent recovery will always notify
+    online_cache = getattr(send_camera_online_email, "_cooldown_cache", None)
+    if isinstance(online_cache, dict):
+        online_cache.pop(int(camera_id), None)
+
+    subject, html_body, text_body = build_camera_status_email(
+        event_kind="camera_offline",
+        camera_id=cam.id,
+        camera_name=cam.name or f"Camera #{cam.id}",
+        camera_location=cam.location or "Default Zone",
+        reason=str(reason or "Stream unreachable"),
+    )
 
     any_sent = False
     for target_email in recipients:
         if _send_email_tracked(
             target_email,
             subject,
-            body,
+            html_body,
+            text_content=text_body,
             category="camera_offline",
             user_id=cam.user_id,
             camera_id=cam.id,
             severity="high",
+            idem_extra=f"cam_offline:{cam.id}:{int(now_ts // max(1, int(cooldown_seconds)))}",
             max_attempts=3,
             async_retries=True,
         ):
             any_sent = True
     return any_sent
+
+
+def send_camera_online_email(camera_id, reason="Camera stream restored and operational", cooldown_seconds=120):
+    """Sends deduplicated camera-online/reconnected notification emails after connectivity recovery."""
+    from apps.cameras.models import Camera
+
+    cam = Camera.objects.filter(id=camera_id, is_active=True).first()
+    if not cam:
+        return False
+
+    now_ts = time.time()
+    cache = getattr(send_camera_online_email, "_cooldown_cache", None)
+    if cache is None:
+        cache = {}
+        setattr(send_camera_online_email, "_cooldown_cache", cache)
+    last_sent = cache.get(int(camera_id))
+    if last_sent is not None and (now_ts - last_sent) < float(cooldown_seconds):
+        return False
+
+    recipients = _resolve_camera_system_recipients(cam)
+    if not recipients:
+        return False
+
+    cache[int(camera_id)] = now_ts
+    offline_cache = getattr(send_camera_offline_email, "_cooldown_cache", None)
+    if isinstance(offline_cache, dict):
+        offline_cache.pop(int(camera_id), None)
+
+    subject, html_body, text_body = build_camera_status_email(
+        event_kind="camera_online",
+        camera_id=cam.id,
+        camera_name=cam.name or f"Camera #{cam.id}",
+        camera_location=cam.location or "Default Zone",
+        reason=str(reason or "Stream restored"),
+    )
+
+    any_sent = False
+    for target_email in recipients:
+        if _send_email_tracked(
+            target_email,
+            subject,
+            html_body,
+            text_content=text_body,
+            category="camera_online",
+            user_id=cam.user_id,
+            camera_id=cam.id,
+            severity="low",
+            idem_extra=f"cam_online:{cam.id}:{int(now_ts // max(1, int(cooldown_seconds)))}",
+            max_attempts=3,
+            async_retries=True,
+        ):
+            any_sent = True
+    return any_sent
+
+
+def send_incident_status_email(
+    user_id,
+    alert,
+    *,
+    old_status: str,
+    new_status: str,
+    actor_name=None,
+    async_dispatch=True,
+):
+    """Notifies user asynchronously when high/critical/restricted incident status changes."""
+    sev = (getattr(alert, "severity", None) or "").lower()
+    ev_type = (getattr(alert, "event_type", None) or "").lower()
+    if sev not in ("high", "critical") and ev_type not in ("restricted_area_entry", "intrusion"):
+        return False
+
+    def _deliver():
+        try:
+            from apps.accounts.models import User
+            from apps.notifications.models import NotificationPreference
+
+            preferences = NotificationPreference.objects.filter(user_id=user_id).first()
+            if preferences and (not preferences.enabled or not getattr(preferences, "notify_system_events", True)):
+                return False
+            user = User.objects.filter(id=user_id, is_active=True).only("email").first()
+            if not user or not user.email:
+                return False
+
+            cam_obj = getattr(alert, "camera", None)
+            cam_id = getattr(alert, "camera_id", None)
+            cam_name = getattr(cam_obj, "name", None) or (f"Camera #{cam_id}" if cam_id else "System")
+            cam_loc = getattr(cam_obj, "location", None) or getattr(alert, "location", None) or "Monitored Area"
+            subject, html_body, text_body = build_incident_status_email(
+                alert_id=int(getattr(alert, "id", 0)),
+                alert_title=getattr(alert, "title", None) or "Security Incident",
+                event_type=ev_type,
+                severity=sev or "medium",
+                old_status=old_status,
+                new_status=new_status,
+                camera_name=str(cam_name),
+                camera_location=str(cam_loc),
+                actor_name=actor_name,
+            )
+            return _send_email_tracked(
+                user.email,
+                subject,
+                html_body,
+                text_content=text_body,
+                category="incident_status_change",
+                user_id=user_id,
+                camera_id=cam_id,
+                alert_id=getattr(alert, "id", None),
+                severity=sev or "medium",
+                idem_extra=f"status:{old_status}->{new_status}",
+                max_attempts=2,
+                async_retries=True,
+            )
+        except Exception:
+            logger.warning("[INCIDENT_STATUS_EMAIL_WARN] alert_id=%s", getattr(alert, "id", None))
+            return False
+        finally:
+            if async_dispatch:
+                try:
+                    from django.db import connection
+                    connection.close()
+                except Exception:
+                    pass
+
+    if async_dispatch:
+        t = threading.Thread(target=_deliver, daemon=True, name=f"IncidentStatusEmail-{getattr(alert, 'id', 'x')}")
+        t.start()
+        return True
+    return _deliver()

@@ -16,9 +16,36 @@
 
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
 import { SUPPORTED_LANGUAGES, DEFAULT_LANGUAGE } from './languages';
-import { translations } from './translations';
+import { enTranslations } from './translations_en';
 
 const I18nContext = createContext(null);
+const loadedDictionaries = { en: enTranslations };
+const pendingLocaleLoads = new Map();
+
+async function ensureLocaleLoaded(code) {
+  if (!code || code === 'en' || loadedDictionaries[code]) {
+    return loadedDictionaries[code] || enTranslations;
+  }
+  if (pendingLocaleLoads.has(code)) {
+    return pendingLocaleLoads.get(code);
+  }
+  const loaderPromise = (async () => {
+    try {
+      if (code === 'hi') {
+        const mod = await import('./translations_hi');
+        loadedDictionaries.hi = mod.hiTranslations;
+      } else if (code === 'kn') {
+        const mod = await import('./translations_kn');
+        loadedDictionaries.kn = mod.knTranslations;
+      }
+      return loadedDictionaries[code] || enTranslations;
+    } finally {
+      pendingLocaleLoads.delete(code);
+    }
+  })();
+  pendingLocaleLoads.set(code, loaderPromise);
+  return loaderPromise;
+}
 
 // Global audit set for missing translations
 if (typeof window !== 'undefined') {
@@ -26,7 +53,7 @@ if (typeof window !== 'undefined') {
 }
 
 export function LanguageProvider({ children }) {
-  const [language, setLanguageState] = useState(() => {
+  const [savedInitialLang] = useState(() => {
     try {
       const saved = localStorage.getItem('deepvision_lang');
       if (saved && SUPPORTED_LANGUAGES.some((l) => l.code === saved)) {
@@ -37,6 +64,19 @@ export function LanguageProvider({ children }) {
     }
     return DEFAULT_LANGUAGE;
   });
+  const [language, setLanguageState] = useState(() =>
+    loadedDictionaries[savedInitialLang] ? savedInitialLang : DEFAULT_LANGUAGE
+  );
+  const [localeVersion, setLocaleVersion] = useState(0);
+
+  useEffect(() => {
+    if (savedInitialLang !== DEFAULT_LANGUAGE && !loadedDictionaries[savedInitialLang]) {
+      ensureLocaleLoaded(savedInitialLang).then(() => {
+        setLanguageState(savedInitialLang);
+        setLocaleVersion((v) => v + 1);
+      });
+    }
+  }, [savedInitialLang]);
 
   const currentLangObj = useMemo(() => {
     return SUPPORTED_LANGUAGES.find((l) => l.code === language) || SUPPORTED_LANGUAGES[0];
@@ -59,15 +99,22 @@ export function LanguageProvider({ children }) {
     if (!SUPPORTED_LANGUAGES.some((l) => l.code === code)) {
       code = DEFAULT_LANGUAGE;
     }
-    setLanguageState(code);
     try {
       localStorage.setItem('deepvision_lang', code);
     } catch {
       // ignore
     }
-    // Dispatch custom event for non-react listeners if needed
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('deepvision:language-changed', { detail: { code } }));
+    const finalize = () => {
+      setLanguageState(code);
+      setLocaleVersion((v) => v + 1);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('deepvision:language-changed', { detail: { code } }));
+      }
+    };
+    if (loadedDictionaries[code]) {
+      finalize();
+    } else {
+      ensureLocaleLoaded(code).then(finalize);
     }
   }, []);
 
@@ -100,17 +147,17 @@ export function LanguageProvider({ children }) {
     }
 
     let translatedStr = undefined;
-    const langDict = translations[language];
+    const langDict = loadedDictionaries[language];
 
     if (langDict && langDict[key] !== undefined) {
       translatedStr = langDict[key];
     } else {
       // Track missing key in active language
-      if (typeof window !== 'undefined' && window.__deepvision_missing_keys) {
+      if (typeof window !== 'undefined' && window.__deepvision_missing_keys && loadedDictionaries[language]) {
         window.__deepvision_missing_keys.add(`${language}:${key}`);
       }
 
-      const defaultDict = translations[DEFAULT_LANGUAGE];
+      const defaultDict = loadedDictionaries[DEFAULT_LANGUAGE];
       if (defaultDict && defaultDict[key] !== undefined) {
         translatedStr = defaultDict[key];
       }
@@ -129,7 +176,7 @@ export function LanguageProvider({ children }) {
     }
 
     return translatedStr;
-  }, [language]);
+  }, [language, localeVersion]);
 
   /**
    * Format dates in Asia/Kolkata timezone with IST indicator or customized locale format.

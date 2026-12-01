@@ -119,6 +119,11 @@ def get_shared_yolo_model(profile_override: Optional[str] = None):
         return None
 
 
+def peek_shared_yolo_model():
+    """Returns the loaded singleton model without triggering disk reads or graph compilation."""
+    return _shared_yolo_model
+
+
 def get_model_load_count() -> int:
     """Returns the number of times a model was loaded from disk."""
     return _model_load_count

@@ -828,6 +828,9 @@ class ClipSceneScheduler:
                 response_state="NEW",
             )
             Notification.objects.create(user_id=user_id, alert=alert, is_read=False, created_at=now_dt)
+            if alert.severity in ("high", "critical", "medium"):
+                from apps.accounts.email_service import dispatch_security_alert_email_async
+                dispatch_security_alert_email_async(user_id, alert)
         except Exception as exc:
             logger.warning("[CLIP_ALERT_EMIT_WARN] cam=%s err=%s", camera_id, exc)
 

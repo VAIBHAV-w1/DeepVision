@@ -17,7 +17,7 @@ export default defineConfig(({ command }) => ({
           if (id.includes('node_modules/react') || id.includes('node_modules/react-dom')) {
             return 'vendor';
           }
-          if (id.includes('translations') || id.includes('i18nContext') || id.includes('/i18n/')) {
+          if (id.includes('translations_en') || id.includes('i18nContext') || id.includes('/i18n/languages')) {
             return 'i18n';
           }
         },

@@ -159,6 +159,18 @@ def alert_acknowledge_view(request, alert_id):
         alert.status = 'acknowledged'
         alert.acknowledged_at = timezone.now()
         alert.save(update_fields=['status', 'acknowledged_at'])
+        try:
+            from apps.accounts.email_service import send_incident_status_email
+            send_incident_status_email(
+                request.user.id,
+                alert,
+                old_status='new',
+                new_status='acknowledged',
+                actor_name=getattr(request.user, 'full_name', None) or getattr(request.user, 'email', None),
+                async_dispatch=True,
+            )
+        except Exception:
+            pass
         msg = f"Alert #{alert.id} acknowledged."
         messages.success(request, msg)
         log_audit(
@@ -191,9 +203,22 @@ def alert_resolve_view(request, alert_id):
         return HttpResponseForbidden("Permission denied.")
     alert = get_object_or_404(Alert, id=alert_id, user_id=request.user.id)
     if alert.status in ('new', 'acknowledged'):
+        prev_status = alert.status
         alert.status = 'resolved'
         alert.resolved_at = timezone.now()
         alert.save(update_fields=['status', 'resolved_at'])
+        try:
+            from apps.accounts.email_service import send_incident_status_email
+            send_incident_status_email(
+                request.user.id,
+                alert,
+                old_status=prev_status,
+                new_status='resolved',
+                actor_name=getattr(request.user, 'full_name', None) or getattr(request.user, 'email', None),
+                async_dispatch=True,
+            )
+        except Exception:
+            pass
         msg = f"Alert #{alert.id} marked as resolved."
         messages.success(request, msg)
         log_audit(
